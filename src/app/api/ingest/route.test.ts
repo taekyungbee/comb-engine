@@ -71,3 +71,16 @@ describe('MEMBER /api/ingest title adoption', () => {
     expect(mocks.document.update).toHaveBeenCalledWith({ where: { id: 'allowed-doc' }, data: { externalId: 'stable-id' } });
   });
 });
+
+describe('/api/ingest skipSummary', () => {
+  it('does not call the summarizer when skipSummary is true', async () => {
+    const { summarizeContent } = await import('@/lib/llm');
+    mocks.document.findFirst.mockResolvedValue(null);
+    const longContent = 'x'.repeat(500);
+    const create = vi.fn().mockResolvedValue({ id: 'new-doc' });
+    Object.assign(mocks.document, { create });
+    await POST(request({ content: longContent, adoptByTitle: false, skipSummary: true }), undefined).catch(() => undefined);
+    expect(summarizeContent).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ summary: null }) }));
+  });
+});

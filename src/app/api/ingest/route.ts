@@ -78,6 +78,7 @@ async function handleTextIngest(request: NextRequest, userId: string) {
     metadata,
     externalId: givenExternalId,
     adoptByTitle,
+    skipSummary,
   } = await request.json();
 
   if (!title || !content) {
@@ -121,6 +122,8 @@ async function handleTextIngest(request: NextRequest, userId: string) {
     projectId,
     adoptByTitle: adoptByTitle === true,
   }, {
+    // 외부 LLM으로 본문을 보내면 안 되는 문서는 요약 없이 본문 그대로 청크·임베딩한다
+    skipSummary: skipSummary === true,
     authorizeDocument: async (document) => {
       if (document.projectId !== (projectId ?? null)) throw new AuthError('프로젝트에 접근할 수 없습니다.', 403);
       await assertCollectionAccess(document.collectionId, userId);
