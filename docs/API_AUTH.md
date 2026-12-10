@@ -42,7 +42,7 @@ To ensure fair usage, API requests are rate-limited per API key (with a fallback
 - **Purpose:** Data ingestion (text or image).
 - **Auth:** API Key or Session
 - **Role:** ADMIN, MEMBER
-- **Body:** `{ title, content, url?, tags?, collectionId?, projectId?, metadata? }` (or multipart for images)
+- **Body:** `{ title, content, url?, tags?, collectionId?, projectId?, metadata?, externalId?, skipSummary? }` (or multipart for images). `skipSummary: true`면 LLM 요약 없이 본문을 그대로 청크·임베딩한다(외부 LLM 전송 금지 문서용)
 - **Response:** `{ success, data: { status } }`
 
 ### 3. POST /api/collect
