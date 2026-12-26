@@ -124,10 +124,11 @@ Collector.collect() → CollectedItem[]
 ```
 Query → bge-m3 임베딩 + sparse vector 생성
   → Qdrant 3-Way Prefetch:
-    - Dense top-20 (의미 검색)
-    - Sparse top-20 (키워드 매칭)
-    - Alias top-15 (한국어↔코드명 브릿지)
+    - Dense top-60 (의미 검색)
+    - Sparse top-60 (키워드 매칭)
+    - Alias top-45 (한국어↔코드명 브릿지)
   → RRF Fusion
+  → 문서당 3조각으로 제한, 재순위 후보 limit×2개(최대 55개)
   → Keyword filter (식별자 정확 매칭)
   → bge-reranker-v2-m3 (Reranker, ratio 0.5 필터링)
   → top-K 반환

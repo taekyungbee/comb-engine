@@ -24,6 +24,34 @@ export interface SearchOptions {
   projectId?: string;
 }
 
+// 긴 문서의 조각이 후보를 독차지하지 않도록, 후보를 넉넉히 모은 뒤 문서당 조각 수를 제한한다 (LAZ-1111)
+const PREFETCH = { dense: 60, text: 60, alias: 45, api: 10 };
+const FUSED_LIMIT = PREFETCH.dense + PREFETCH.text + PREFETCH.alias + PREFETCH.api;
+const MAX_CHUNKS_PER_DOCUMENT = 3;
+/** 재순위는 후보 수에 비례해 느려지므로 limit 이 커도 이 수를 넘기지 않는다 */
+const MAX_RERANK_CANDIDATES = 55;
+
+/**
+ * 결합 순위 순서로 문서당 perDocument 개까지 고른다.
+ * 문서 수가 적어 max 개를 못 채우면(프로젝트 한정 검색 등) 제한 때문에 빠진 조각으로 채운다.
+ */
+export function limitPerDocument<T extends { id: string | number; payload?: Record<string, unknown> | null }>(
+  points: T[],
+  max: number,
+  perDocument = MAX_CHUNKS_PER_DOCUMENT,
+): T[] {
+  const counts = new Map<string, number>();
+  const picked: T[] = [];
+  const overflow: T[] = [];
+  for (const point of points) {
+    const key = String(point.payload?.document_id || point.id);
+    const count = counts.get(key) ?? 0;
+    counts.set(key, count + 1);
+    (count < perDocument ? picked : overflow).push(point);
+  }
+  return [...picked, ...overflow].slice(0, max);
+}
+
 export async function searchSimilar(
   query: string,
   options: SearchOptions = {}
@@ -70,31 +98,31 @@ export async function searchSimilar(
     ? { must: [{ key: 'title', match: { text: 'API_ENDPOINT' } }, ...(filter?.must || [])] }
     : undefined;
 
-  // Dense top-20 + Sparse top-20 + Alias top-15 (+ API boost) → RRF fusion
+  // Dense + Sparse + Alias (+ API boost) → RRF fusion
   const prefetch = [
     {
       query: queryVector,
       using: 'dense' as const,
-      limit: 20,
+      limit: PREFETCH.dense,
       ...(filter ? { filter } : {}),
     },
     {
       query: sparse,
       using: 'text' as const,
-      limit: 20,
+      limit: PREFETCH.text,
       ...(filter ? { filter } : {}),
     },
     {
       query: queryVector, // 동일 벡터 재사용 (추가 임베딩 없음)
       using: 'alias' as const,
-      limit: 15,
+      limit: PREFETCH.alias,
       ...(filter ? { filter } : {}),
     },
     // API 쿼리일 때 API_ENDPOINT 문서 전용 prefetch 추가
     ...(apiFilter ? [{
       query: queryVector,
       using: 'dense' as const,
-      limit: 10,
+      limit: PREFETCH.api,
       filter: apiFilter,
     }] : []),
   ];
@@ -102,9 +130,12 @@ export async function searchSimilar(
   const hybridResults = await qdrant.query(collection, {
     prefetch,
     query: { fusion: 'rrf' as const },
-    limit: limit * 2, // reranker 전 후보
+    limit: FUSED_LIMIT,
     with_payload: true,
   });
+
+  // reranker 전 후보
+  const hybridPoints = limitPerDocument(hybridResults.points, Math.min(limit * 2, MAX_RERANK_CANDIDATES));
 
   // Keyword filter 결과 추가 (식별자 정확 매칭)
   const keywordPoints: Array<{ id: string | number; score: number; payload?: Record<string, unknown> | null }> = [];
@@ -129,7 +160,7 @@ export async function searchSimilar(
   const seenIds = new Set<string | number>();
   const combined: CandidatePoint[] = [];
 
-  for (const p of hybridResults.points) {
+  for (const p of hybridPoints) {
     if (!seenIds.has(p.id)) {
       seenIds.add(p.id);
       combined.push({
