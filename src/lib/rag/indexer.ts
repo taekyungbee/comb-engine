@@ -4,7 +4,7 @@ import { summarizeContent } from '@/lib/llm';
 import { createHash, randomUUID } from 'crypto';
 import { getQdrantClient, getCollectionName, textToSparse } from '@/lib/qdrant';
 import { getAliasEmbeddingText } from './aliases';
-import type { SourceType, Prisma } from '@prisma/client';
+import type { Document, SourceType, Prisma } from '@prisma/client';
 
 export interface IndexableItem {
   sourceId: string;
@@ -46,7 +46,7 @@ function computeHash(content: string): string {
 }
 
 const MIN_CONTENT_LENGTH = 10;
-const CHUNK_SIZE = 1500;
+export const CHUNK_SIZE = 1500;
 
 /** maxLen 을 넘는 한 줄을 공백 위치에서 나눈다. 알맞은 공백이 없으면 글자 수로 자른다. */
 function splitLongLine(line: string, maxLen: number): string[] {
@@ -307,13 +307,33 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
   return 'new';
 }
 
+/** 요약으로 색인된 기존 문서를 저장된 본문 전체로 다시 색인한다 (scripts/reindex-summary-docs.ts) */
+export function reindexSummaryDocument(documentId: string): Promise<ReindexResult> {
+  return reindexStoredDocument(documentId, (document) => isIndexedBySummary(document, document.sourceType));
+}
+
+/** maxLength 글자를 넘는 청크가 있는 기존 문서를 지금 기준으로 다시 나눠 색인한다 (LAZ-1117) */
+export async function reindexLongChunkDocument(documentId: string, maxLength: number): Promise<ReindexResult> {
+  if (maxLength < CHUNK_SIZE) throw new Error(`글자 수는 ${CHUNK_SIZE} 이상이어야 함`);
+  return reindexStoredDocument(documentId, async (document) => {
+    const chunks = await prisma.documentChunk.findMany({ where: { documentId: document.id }, select: { content: true } });
+    // 대상을 고르는 SQL 의 char_length 와 같은 단위(코드 포인트)로 센다
+    return chunks.some((c) => [...c.content].length > maxLength);
+  });
+}
+
+export interface ReindexResult {
+  status: 'reindexed' | 'skipped';
+  chunks: number;
+}
+
 /**
- * 요약으로 색인된 기존 문서를 저장된 본문 전체로 다시 색인한다 (scripts/reindex-summary-docs.ts).
+ * needsReindex 가 true 인 기존 문서를 저장된 본문으로 다시 색인한다.
  * 문서와 요약은 그대로 두고 청크만 바꾼다. 실패하면 이전 청크가 그대로 남아 다시 실행할 수 있다.
  */
-export async function reindexSummaryDocument(documentId: string): Promise<{ status: 'reindexed' | 'skipped'; chunks: number }> {
+async function reindexStoredDocument(documentId: string, needsReindex: (document: Document) => Promise<boolean>): Promise<ReindexResult> {
   const document = await prisma.document.findUnique({ where: { id: documentId } });
-  if (!document || !(await isIndexedBySummary(document, document.sourceType))) return { status: 'skipped', chunks: 0 };
+  if (!document || !(await needsReindex(document))) return { status: 'skipped', chunks: 0 };
 
   const embedded = await embedChunks(document.content, document.sourceType, document.title);
   await saveChunks(documentId, embedded, document.sourceType, {

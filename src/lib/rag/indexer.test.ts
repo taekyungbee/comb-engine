@@ -17,7 +17,7 @@ vi.mock('@/lib/qdrant', () => ({
 vi.mock('@/lib/llm', () => ({ summarizeContent: vi.fn() }));
 vi.mock('./embedding', () => ({ getEmbeddingProvider: () => ({ embedBatch: mocks.embedBatch }) }));
 import { summarizeContent } from '@/lib/llm';
-import { deleteDocuments, indexItem, reindexSummaryDocument } from './indexer';
+import { deleteDocuments, indexItem, reindexLongChunkDocument, reindexSummaryDocument } from './indexer';
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -316,6 +316,38 @@ describe('본문 전체 색인', () => {
       expect(mocks.documentChunk.deleteMany).not.toHaveBeenCalled();
       expect(mocks.upsert).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('reindexLongChunkDocument', () => {
+  const content = '가나다라마 '.repeat(700).trim();
+  const document = { id: 'd1', contentHash: 'h1', updatedAt: new Date('2026-01-01'), title: '제목', content, summary: '- 요약', sourceType: 'RSS_FEED', projectId: null, collectionId: null, url: null };
+  const stored = (...chunks: string[]) => {
+    mocks.document.findUnique.mockResolvedValue(document);
+    mocks.documentChunk.findMany.mockResolvedValue(chunks.map((text, i) => ({ id: `old-${i}`, content: text })));
+  };
+  beforeEach(() => {
+    mocks.embedBatch.mockImplementation(async (texts: string[]) => texts.map(() => [0.1]));
+  });
+
+  it('긴 청크가 있는 문서를 1,500자 이하로 다시 나누고 내용은 모두 남긴다', async () => {
+    stored(content);
+    await expect(reindexLongChunkDocument('d1', 2100)).resolves.toEqual({ status: 'reindexed', chunks: 3 });
+    expect(Math.max(...createdText().map((t) => t.length))).toBeLessThanOrEqual(1500);
+    expect(createdText().join(' ')).toBe(content);
+    expect(mocks.document.update).not.toHaveBeenCalled();
+    expect(mocks.deletePoints).toHaveBeenCalledExactlyOnceWith('test', staleFilter('d1', ['old-0']));
+  });
+
+  it('긴 청크가 없으면 건너뛴다. 길이는 이모지도 한 글자로 센다', async () => {
+    stored('가'.repeat(2100), '😀'.repeat(2100));
+    await expect(reindexLongChunkDocument('d1', 2100)).resolves.toEqual({ status: 'skipped', chunks: 0 });
+    expectNoWrites();
+  });
+
+  it('청크 최대 길이보다 작은 기준은 거부한다', async () => {
+    await expect(reindexLongChunkDocument('d1', 1499)).rejects.toThrow('1500 이상');
+    expectNoWrites();
   });
 });
 
