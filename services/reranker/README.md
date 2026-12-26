@@ -5,7 +5,7 @@ Gitea `geng/rag-reranker` 저장소를 이 디렉터리로 흡수했다(LAZ-780,
 
 - `POST /rerank` `{ query, documents[], top_k }` → `{ results: [{ index, score, document }] }` (문서는 2000자에서 자름)
 - `GET /health` → `{ status: "ok", model: "bge-reranker-v2-m3" }`
-- 포트 10800, 비루트(`nonroot`) 실행, 모델은 이미지 빌드 때 내려받는다(이미지 ~3GB, CPU torch)
+- 포트 10800, 비루트(`nonroot`) 실행, 모델은 이미지 빌드 때 내려받는다(이미지 약 8.8GB. CPU로 실행하지만 torch 는 CUDA 포함 기본 배포판이다)
 
 ## 배포 (Coolify, dev-server)
 
@@ -19,6 +19,11 @@ Gitea `geng/rag-reranker` 저장소를 이 디렉터리로 흡수했다(LAZ-780,
 
 옛 Coolify 앱 `rag-reranker`(uuid `reranker00000000000000rk`, Gitea `geng/rag-reranker`)는 exited 상태로 두었다가
 `comb-reranker` 가 healthy 이고 comb-engine `RERANKER_URL` 이 새 앱을 가리키면 삭제한다(PLAN.md Phase 8).
+
+## 패키지 버전
+
+`requirements.txt` 에 운영 이미지의 버전을 모두 고정했다. 다시 빌드해도 버전이 바뀌지 않는다.
+올릴 때는 새 `python:3.11-slim` 컨테이너에 직접 쓰는 패키지의 새 버전만 설치하고, 검색 시간과 재순위 점수를 비교한 뒤 `pip freeze` 결과로 전체를 다시 적는다.
 
 ## 로컬 실행
 
