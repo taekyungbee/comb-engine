@@ -194,7 +194,11 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
     if (existing.contentHash === contentHash) {
       return 'skipped';
     }
-    // 콘텐츠 변경됨 → 기존 청크 삭제 후 재인덱싱
+    // 콘텐츠 변경됨 → 기존 청크 삭제 후 재인덱싱 (Qdrant 의 옛 포인트는 새 포인트 적재 뒤에 지운다)
+    const previousChunks = await prisma.documentChunk.findMany({
+      where: { documentId: existing.id },
+      select: { id: true },
+    });
     await prisma.documentChunk.deleteMany({ where: { documentId: existing.id } });
 
     const summary = skipSummary
@@ -222,7 +226,7 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
       projectId: item.projectId ?? existing.projectId ?? undefined,
       collectionId: item.collectionId ?? existing.collectionId ?? undefined,
       url: item.url ?? existing.url ?? undefined,
-    });
+    }, previousChunks.map((c) => c.id));
     return 'updated';
   }
 
@@ -299,12 +303,17 @@ export function buildChunkPayload(
   };
 }
 
-/** 청크 생성 + 임베딩 + Qdrant 적재 */
+/**
+ * 청크 생성 + 임베딩 + Qdrant 적재.
+ * previousChunkIds 를 주면(문서 갱신) 적재에 성공한 뒤 이 문서의 옛 포인트를 지운다.
+ * 적재에 실패하면 옛 포인트를 남긴다 — 검색 결과가 비는 것보다 이전 내용이 낫다.
+ */
 async function createAndEmbedChunks(
   documentId: string,
   content: string,
   sourceType: SourceType,
   ctx: ChunkPayloadContext,
+  previousChunkIds?: string[],
 ): Promise<void> {
   const title = ctx.title;
   const chunks = smartChunk(content, { sourceType });
@@ -351,11 +360,31 @@ async function createAndEmbedChunks(
 
     await qdrant.upsert(collection, { points });
     console.log(`[Indexer] Qdrant 적재: ${points.length}개`);
+
+    if (previousChunkIds) await deleteStalePoints(documentId, points.map((p) => p.id), previousChunkIds);
   } catch (error) {
-    console.error(`[Indexer] Qdrant 적재 실패:`, error);
+    console.error(`[Indexer] Qdrant 적재·정리 실패:`, error);
     // Qdrant 실패해도 pgvector에는 저장됨
   }
 
+}
+
+/**
+ * 문서의 현재 청크가 아닌 Qdrant 포인트 삭제.
+ * document_id 필터로 지우므로 이전 갱신에서 남은 포인트도 함께 정리된다.
+ * document_id 가 없는 레거시 포인트는 옛 청크 ID 로 지운다.
+ */
+async function deleteStalePoints(documentId: string, currentIds: string[], previousIds: string[]): Promise<void> {
+  const qdrant = getQdrantClient();
+  const collection = getCollectionName();
+  await qdrant.delete(collection, {
+    wait: true,
+    filter: {
+      must: [{ key: 'document_id', match: { value: documentId } }],
+      must_not: [{ has_id: currentIds }],
+    },
+  });
+  if (previousIds.length > 0) await qdrant.delete(collection, { wait: true, points: previousIds });
 }
 
 /**
