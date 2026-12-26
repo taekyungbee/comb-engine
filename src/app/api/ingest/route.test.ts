@@ -15,6 +15,7 @@ vi.mock('@/lib/api-auth', () => ({
 }));
 vi.mock('@/middleware/rate-limit', () => ({ rateLimitMiddleware: () => (handler: unknown) => handler }));
 vi.mock('@/lib/llm', () => ({ summarizeContent: vi.fn() }));
+vi.mock('@/lib/rag/embedding', () => ({ getEmbeddingProvider: () => ({ embedBatch: async (texts: string[]) => texts.map(() => [0.1]) }) }));
 import { POST } from './route';
 
 const content = 'a document body long enough to index';

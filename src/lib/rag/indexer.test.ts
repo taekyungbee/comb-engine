@@ -19,6 +19,12 @@ import { deleteDocuments, indexItem, reindexSummaryDocument } from './indexer';
 
 beforeEach(() => { vi.resetAllMocks(); });
 
+function expectNoWrites() {
+  for (const write of [mocks.document.create, mocks.document.update, mocks.documentChunk.create, mocks.documentChunk.deleteMany, mocks.upsert, mocks.deletePoints]) {
+    expect(write).not.toHaveBeenCalled();
+  }
+}
+
 describe('indexItem title adoption authorization', () => {
   const item = { sourceId: 's1', sourceType: 'API_INGEST' as const, externalId: 'new-id', title: 'same title', content: 'updated document body', adoptByTitle: true };
 
@@ -256,15 +262,81 @@ describe('본문 전체 색인', () => {
       expect(mocks.documentChunk.create).not.toHaveBeenCalled();
     });
 
-    it.each([
-      ['임베딩', () => mocks.embedBatch.mockRejectedValue(new Error('Ollama unavailable'))],
-      ['Qdrant 적재', () => mocks.upsert.mockRejectedValue(new Error('Qdrant unavailable'))],
-    ])('%s에 실패하면 새 청크만 지우고 이전 청크와 포인트를 남긴다', async (_name, fail) => {
+    it('임베딩에 실패하면 아무것도 바꾸지 않는다', async () => {
       mocks.document.findUnique.mockResolvedValue(document);
-      fail();
+      mocks.embedBatch.mockRejectedValue(new Error('Ollama unavailable'));
+      await expect(reindexSummaryDocument('d1')).rejects.toThrow('Ollama unavailable');
+      expectNoWrites();
+    });
+
+    it('Qdrant 적재에 실패하면 새 청크만 지우고 이전 청크와 포인트를 남긴다', async () => {
+      mocks.document.findUnique.mockResolvedValue(document);
+      mocks.upsert.mockRejectedValue(new Error('Qdrant unavailable'));
       await expect(reindexSummaryDocument('d1')).rejects.toThrow();
       expect(mocks.documentChunk.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { documentId: 'd1', id: { notIn: ['old-0'] } } });
       expect(mocks.deletePoints).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('긴 줄 나누기와 임베딩 실패', () => {
+  const item = { sourceId: 's1', sourceType: 'API_INGEST' as const, externalId: 'e1', title: '제목', content: '' };
+  const created = () => mocks.documentChunk.create.mock.calls.map(([{ data }]) => data.content as string);
+  const plain = (text: string) => text.replace(/\s/g, '');
+
+  beforeEach(() => {
+    let n = 0;
+    mocks.document.findUnique.mockResolvedValue(null);
+    mocks.document.create.mockResolvedValue({ id: 'd1' });
+    mocks.documentChunk.findMany.mockResolvedValue([{ id: 'old-0', content: '이전 본문' }]);
+    mocks.documentChunk.create.mockImplementation(async ({ data }: { data: object }) => ({ id: `new-${++n}`, ...data }));
+    mocks.embedBatch.mockImplementation(async (texts: string[]) => texts.map(() => [0.1]));
+    mocks.upsert.mockResolvedValue({});
+    mocks.deletePoints.mockResolvedValue({});
+  });
+
+  it.each([
+    ['공백이 있는 긴 줄', `머리말\n${'띄어쓰기가 있는 긴 문장 '.repeat(400)}\n맺음말`, 'API_INGEST' as const],
+    ['공백이 없는 긴 줄', `머리말\n${'가나다라마바사'.repeat(700)}\n맺음말`, 'API_INGEST' as const],
+    ['이모지만 이어진 긴 줄', `a${'😀'.repeat(2000)}`, 'API_INGEST' as const],
+    ['공백만 있는 긴 줄', `머리말\n${' '.repeat(5000)}\n맺음말`, 'API_INGEST' as const],
+    ['Oracle 헤더와 EXCEPTION 의 긴 줄', `CREATE OR REPLACE PROCEDURE P_TEST(${'P_ARG IN VARCHAR2,'.repeat(150)}) IS\nBEGIN NULL;\nSELECT 1 INTO V FROM DUAL;\nEXCEPTION ${'WHEN_OTHERS_THEN_NULL;'.repeat(200)}`, 'ORACLE_SCHEMA' as const],
+  ])('%s도 1,500자 이하로 나누고 내용을 빠뜨리지 않는다', async (_name, content, sourceType) => {
+    await expect(indexItem({ ...item, content, sourceType }, { skipSummary: true })).resolves.toBe('new');
+    const chunks = created();
+    expect(chunks.every((c) => c.length > 0 && c.length <= 1500 && c.isWellFormed())).toBe(true);
+    if (sourceType === 'API_INGEST') expect(plain(chunks.join(''))).toBe(plain(content));
+  });
+
+  it('공백이 있으면 단어 중간을 자르지 않는다', async () => {
+    await indexItem({ ...item, content: 'abcdefghi '.repeat(400) }, { skipSummary: true });
+    expect(created().length).toBeGreaterThan(1);
+    expect(created().every((c) => /^(abcdefghi\s?)+$/.test(c))).toBe(true);
+  });
+
+  it.each([
+    ['임베딩 오류', () => mocks.embedBatch.mockRejectedValue(new Error('Ollama embedBatch error: 400'))],
+    ['별칭 임베딩 오류', () => mocks.embedBatch.mockResolvedValueOnce([[0.1]]).mockRejectedValueOnce(new Error('Ollama embedBatch error: 400'))],
+    ['임베딩 수 부족', () => mocks.embedBatch.mockResolvedValue([])],
+  ])('%s: 갱신하던 문서는 이전 상태로 두고, 새 문서는 만들지 않는다', async (_name, fail) => {
+    fail();
+    mocks.document.findUnique.mockResolvedValue({ id: 'd1', contentHash: 'old-hash' });
+    await expect(indexItem({ ...item, content: '바뀐 본문입니다. 충분히 긴 내용.' }, { skipSummary: true })).rejects.toThrow();
+    mocks.embedBatch.mockReset();
+    fail();
+    mocks.document.findUnique.mockResolvedValue(null);
+    await expect(indexItem({ ...item, content: '새 문서 본문입니다. 충분히 긴 내용.' }, { skipSummary: true })).rejects.toThrow();
+    expectNoWrites();
+  });
+
+  it('이어받은 문서는 임베딩에 성공한 뒤에만 externalId 를 바꾼다', async () => {
+    const adopt = { ...item, externalId: 'new-id', content: '바뀐 본문입니다. 충분히 긴 내용.', adoptByTitle: true };
+    const options = { skipSummary: true, authorizeDocument: vi.fn() };
+    mocks.document.findFirst.mockResolvedValue({ id: 'legacy', externalId: 'old-id', contentHash: 'old-hash' });
+    mocks.embedBatch.mockRejectedValueOnce(new Error('Ollama unavailable'));
+    await expect(indexItem(adopt, options)).rejects.toThrow('Ollama unavailable');
+    expectNoWrites();
+    await expect(indexItem(adopt, options)).resolves.toBe('updated');
+    expect(mocks.document.update).toHaveBeenCalledExactlyOnceWith({ where: { id: 'legacy' }, data: expect.objectContaining({ externalId: 'new-id' }) });
   });
 });

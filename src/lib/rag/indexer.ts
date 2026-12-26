@@ -48,16 +48,32 @@ function computeHash(content: string): string {
 const MIN_CONTENT_LENGTH = 10;
 const CHUNK_SIZE = 1500;
 
-/** 줄 단위 청킹 */
+/** maxLen 을 넘는 한 줄을 공백 위치에서 나눈다. 알맞은 공백이 없으면 글자 수로 자른다. */
+function splitLongLine(line: string, maxLen: number): string[] {
+  const parts: string[] = [];
+  let rest = line;
+  while (rest.length > maxLen) {
+    const space = rest.lastIndexOf(' ', maxLen - 1);
+    let cut = space >= maxLen / 2 ? space + 1 : maxLen;
+    // 이모지 같은 두 칸짜리 문자(서로게이트 쌍)의 가운데를 자르지 않는다
+    if (/[\uD800-\uDBFF]/.test(rest[cut - 1]) && /[\uDC00-\uDFFF]/.test(rest[cut])) cut--;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+/** 줄 단위 청킹. 임베딩 입력 한도를 넘지 않도록 maxLen 보다 긴 줄도 나눈다 (LAZ-1111) */
 function chunkByLines(text: string, maxLen: number): { text: string; index: number }[] {
-  const lines = text.split('\n');
+  const lines = text.split('\n').flatMap((line) => (line.length > maxLen ? splitLongLine(line, maxLen) : [line]));
   const chunks: { text: string; index: number }[] = [];
   let buf = '';
   let idx = 0;
 
   for (const line of lines) {
     if (buf.length + line.length + 1 > maxLen && buf.length > 0) {
-      chunks.push({ text: buf.trim(), index: idx++ });
+      if (buf.trim()) chunks.push({ text: buf.trim(), index: idx++ });
       buf = '';
     }
     buf += (buf ? '\n' : '') + line;
@@ -85,7 +101,7 @@ function chunkOracleProcedure(content: string): { text: string; index: number }[
   const rest = content.slice(headerMatch[0].length);
 
   // 헤더 (선언부 포함 시그니처)
-  chunks.push({ text: header, index: idx++ });
+  chunks.push(...chunkByLines(header, CHUNK_SIZE).map((c) => ({ ...c, index: idx++ })));
 
   // EXCEPTION 블록 분리
   const exceptionIdx = rest.search(/\bEXCEPTION\b/i);
@@ -102,7 +118,7 @@ function chunkOracleProcedure(content: string): { text: string; index: number }[
 
   // EXCEPTION 블록
   if (exceptionPart.trim()) {
-    chunks.push({ text: exceptionPart.trim(), index: idx++ });
+    chunks.push(...chunkByLines(exceptionPart.trim(), CHUNK_SIZE).map((c) => ({ ...c, index: idx++ })));
   }
 
   return chunks.filter((c) => c.text.length >= 20);
@@ -182,6 +198,7 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
   const contentHash = computeHash(item.content);
 
   // 중복 체크
+  let adopted = false;
   let existing = await prisma.document.findUnique({
     where: {
       sourceId_externalId: {
@@ -210,10 +227,8 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
     }
     if (candidate) {
       await options.authorizeDocument(candidate);
-      existing = await prisma.document.update({
-        where: { id: candidate.id },
-        data: { externalId: item.externalId },
-      });
+      existing = candidate;
+      adopted = true;
       console.log(`[Indexer] externalId 이주: "${item.title}" ${candidate.externalId ?? '(none)'} → ${item.externalId}`);
     }
   }
@@ -222,18 +237,25 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
     if (existing.contentHash === contentHash) {
       // 요약만 색인된 문서를 본문 색인으로 바꿀 때는 내용이 같아도 다시 색인한다 (LAZ-1111)
       const switchToFullText = skipSummary && !item.summary && await isIndexedBySummary(existing, item.sourceType);
-      if (!switchToFullText) return 'skipped';
+      if (!switchToFullText) {
+        if (adopted) await prisma.document.update({ where: { id: existing.id }, data: { externalId: item.externalId } });
+        return 'skipped';
+      }
     }
+    const summary = skipSummary
+      ? (item.summary || null)
+      : (item.summary || await generateSummary(item.title, item.content, item.sourceType));
+
+    // 요약은 표시용으로만 저장하고 색인은 본문 전체로 한다 (LAZ-1111)
+    // 임베딩을 먼저 끝낸다. 실패하면 문서·청크·포인트를 바꾸지 않았으므로 이전 상태 그대로 다시 시도할 수 있다
+    const embedded = await embedChunks(item.content, item.sourceType, item.title);
+
     // 콘텐츠 변경됨 → 기존 청크 삭제 후 재인덱싱 (Qdrant 의 옛 포인트는 새 포인트 적재 뒤에 지운다)
     const previousChunks = await prisma.documentChunk.findMany({
       where: { documentId: existing.id },
       select: { id: true },
     });
     await prisma.documentChunk.deleteMany({ where: { documentId: existing.id } });
-
-    const summary = skipSummary
-      ? (item.summary || null)
-      : (item.summary || await generateSummary(item.title, item.content, item.sourceType));
 
     await prisma.document.update({
       where: { id: existing.id },
@@ -247,11 +269,11 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
         publishedAt: item.publishedAt,
         url: item.url,
         projectId: item.projectId,
+        ...(adopted ? { externalId: item.externalId } : {}),
       },
     });
 
-    // 요약은 표시용으로만 저장하고 색인은 본문 전체로 한다 (LAZ-1111)
-    await createAndEmbedChunks(existing.id, item.content, item.sourceType, {
+    await storeChunks(existing.id, embedded, item.sourceType, {
       title: item.title,
       projectId: item.projectId ?? existing.projectId ?? undefined,
       collectionId: item.collectionId ?? existing.collectionId ?? undefined,
@@ -264,7 +286,8 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
     ? (item.summary || null)
     : (item.summary || await generateSummary(item.title, item.content, item.sourceType));
 
-  // 신규 문서
+  // 신규 문서 (임베딩에 실패하면 문서를 만들지 않는다)
+  const embedded = await embedChunks(item.content, item.sourceType, item.title);
   const doc = await prisma.document.create({
     data: {
       sourceId: item.sourceId,
@@ -283,7 +306,7 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
     },
   });
 
-  await createAndEmbedChunks(doc.id, item.content, item.sourceType, {
+  await storeChunks(doc.id, embedded, item.sourceType, {
     title: item.title,
     projectId: item.projectId,
     collectionId: item.collectionId,
@@ -300,13 +323,14 @@ export async function reindexSummaryDocument(documentId: string): Promise<{ stat
   const document = await prisma.document.findUnique({ where: { id: documentId } });
   if (!document || !(await isIndexedBySummary(document, document.sourceType))) return { status: 'skipped', chunks: 0 };
 
+  const embedded = await embedChunks(document.content, document.sourceType, document.title);
   const previousIds = (await prisma.documentChunk.findMany({
     where: { documentId },
     select: { id: true },
   })).map((c) => c.id);
 
   try {
-    const { chunks, indexed } = await createAndEmbedChunks(documentId, document.content, document.sourceType, {
+    const { chunks, indexed } = await storeChunks(documentId, embedded, document.sourceType, {
       title: document.title,
       projectId: document.projectId,
       collectionId: document.collectionId,
@@ -361,23 +385,40 @@ export function buildChunkPayload(
   };
 }
 
+interface EmbeddedChunk {
+  text: string;
+  index: number;
+  dense: number[];
+  /** 코드명↔한국어 별칭 브릿지용 벡터 */
+  alias: number[];
+}
+
+/** 본문을 청크로 나누고 bge-m3 임베딩을 만든다. DB·Qdrant 는 바꾸지 않는다. */
+async function embedChunks(content: string, sourceType: SourceType, title: string): Promise<EmbeddedChunk[]> {
+  const chunks = smartChunk(content, { sourceType });
+  console.log(`[Indexer] smartChunk(${sourceType}): ${content.length}자 → ${chunks.length}개 청크`);
+
+  const provider = getEmbeddingProvider();
+  const dense = await provider.embedBatch(chunks.map((c) => c.text));
+  const alias = await provider.embedBatch(chunks.map((c) => getAliasEmbeddingText(title, c.text)));
+  if (dense.length !== chunks.length || alias.length !== chunks.length) {
+    throw new Error(`임베딩 수가 청크 수와 다름 (청크 ${chunks.length}, 본문 ${dense.length}, 별칭 ${alias.length})`);
+  }
+  return chunks.map((c, i) => ({ ...c, dense: dense[i], alias: alias[i] }));
+}
+
 /**
- * 청크 생성 + 임베딩 + Qdrant 적재.
+ * 임베딩한 청크를 DB 와 Qdrant 에 저장.
  * previousChunkIds 를 주면(문서 갱신) 적재에 성공한 뒤 이 문서의 옛 포인트를 지운다.
  * 적재에 실패하면 옛 포인트를 남긴다 — 검색 결과가 비는 것보다 이전 내용이 낫다. 이때 indexed 는 false.
  */
-async function createAndEmbedChunks(
+async function storeChunks(
   documentId: string,
-  content: string,
+  chunks: EmbeddedChunk[],
   sourceType: SourceType,
   ctx: ChunkPayloadContext,
   previousChunkIds?: string[],
 ): Promise<{ chunks: number; indexed: boolean }> {
-  const title = ctx.title;
-  const chunks = smartChunk(content, { sourceType });
-
-  console.log(`[Indexer] smartChunk(${sourceType}): ${content.length}자 → ${chunks.length}개 청크`);
-
   const createdChunks = await Promise.all(
     chunks.map((chunk) =>
       prisma.documentChunk.create({
@@ -391,15 +432,6 @@ async function createAndEmbedChunks(
     )
   );
 
-  // bge-m3 임베딩
-  const provider = getEmbeddingProvider();
-  const texts = createdChunks.map((c) => c.content);
-  const embeddings = await provider.embedBatch(texts);
-
-  // alias 벡터용 임베딩 (코드명↔한국어 별칭 브릿지)
-  const aliasTexts = createdChunks.map((c) => getAliasEmbeddingText(title || '', c.content));
-  const aliasEmbeddings = await provider.embedBatch(aliasTexts);
-
   // Qdrant 적재
   try {
     const qdrant = getQdrantClient();
@@ -409,9 +441,9 @@ async function createAndEmbedChunks(
     const points = createdChunks.map((chunk, i) => ({
       id: chunk.id,
       vector: {
-        dense: embeddings[i],
+        dense: chunks[i].dense,
         text: textToSparse(chunk.content),
-        alias: aliasEmbeddings[i],
+        alias: chunks[i].alias,
       },
       payload: buildChunkPayload(chunk, documentId, sourceType, ctx),
     }));
