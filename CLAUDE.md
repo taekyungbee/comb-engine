@@ -211,3 +211,4 @@ python3 scripts/sb-vision-ingest.py <pptx_path> --workers 4 --project komca
 | `ZAI_API_KEY`          | z.ai LLM Judge                             |
 | `BAALDA_MCP_TOKEN`     | baalda 수집기(BAALDA)용 MCP 토큰 (`mcp_…`)  |
 | `RERANKER_URL`         | 재순위 서비스 (`services/reranker`, :10800) |
+| `RERANKER_TIMEOUT_MS`  | 재순위 제한 시간 (기본 25000, 넘기면 Hybrid 점수로 응답) |

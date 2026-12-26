@@ -33,7 +33,8 @@ class RerankResponse(BaseModel):
 @app.post("/rerank", response_model=RerankResponse)
 def rerank(req: RerankRequest):
     pairs = [[req.query, doc[:2000]] for doc in req.documents]
-    scores = model.predict(pairs).tolist()
+    # 한 묶음으로 처리하면 모든 문서를 가장 긴 문서 길이에 맞춰 계산한다. 1건씩 처리해 이 낭비를 없앤다 (LAZ-1044)
+    scores = model.predict(pairs, batch_size=1).tolist()
 
     indexed = sorted(enumerate(scores), key=lambda x: x[1], reverse=True)
     results = [
