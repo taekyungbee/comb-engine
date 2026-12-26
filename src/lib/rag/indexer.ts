@@ -32,7 +32,7 @@ export interface IndexableItem {
 }
 
 export interface IndexOptions {
-  /** true면 요약만 스킵 (임베딩은 항상 실행) */
+  /** true면 요약 없이 본문 전체를 청크·임베딩한다. 요약으로 색인돼 있던 문서는 내용이 같아도 다시 색인한다 */
   skipSummary?: boolean;
   /** Called before touching an existing document. Title/URL adoption requires this check. */
   authorizeDocument?: (document: { collectionId: string | null; projectId: string | null }) => Promise<void>;
@@ -155,6 +155,18 @@ function smartChunk(content: string, opts: { sourceType: string }): { text: stri
   return chunkByLines(content, CHUNK_SIZE);
 }
 
+/** 현재 청크가 본문이 아니라 저장된 요약으로 만들어졌는지 확인. 요약이 있어도 본문으로 색인된 문서는 false. */
+async function isIndexedBySummary(document: { id: string; summary: string | null }, sourceType: string): Promise<boolean> {
+  if (!document.summary) return false;
+  const chunks = await prisma.documentChunk.findMany({
+    where: { documentId: document.id },
+    select: { content: true },
+    orderBy: { chunkIndex: 'asc' },
+  });
+  const summaryChunks = smartChunk(document.summary, { sourceType });
+  return chunks.length === summaryChunks.length && chunks.every((c, i) => c.content === summaryChunks[i].text);
+}
+
 export async function indexItem(item: IndexableItem, options: IndexOptions = {}): Promise<'new' | 'updated' | 'skipped'> {
   const { skipSummary = false } = options;
 
@@ -205,7 +217,9 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
 
   if (existing) {
     if (existing.contentHash === contentHash) {
-      return 'skipped';
+      // 요약만 색인된 문서를 본문 색인으로 바꿀 때는 내용이 같아도 다시 색인한다 (LAZ-1111)
+      const switchToFullText = skipSummary && !item.summary && await isIndexedBySummary(existing, item.sourceType);
+      if (!switchToFullText) return 'skipped';
     }
     // 콘텐츠 변경됨 → 기존 청크 삭제 후 재인덱싱 (Qdrant 의 옛 포인트는 새 포인트 적재 뒤에 지운다)
     const previousChunks = await prisma.documentChunk.findMany({

@@ -150,3 +150,47 @@ describe('indexItem url 이주', () => {
     expect(mocks.document.update).not.toHaveBeenCalled();
   });
 });
+
+describe('indexItem 요약 색인을 본문 색인으로 교체', () => {
+  const lines = Array.from({ length: 60 }, (_, i) => `${i}번째 줄: 본문 뒤쪽까지 검색되어야 하는 내용입니다.`);
+  const content = lines.join('\n');
+  const summary = '- 요약 한 줄';
+  const item = { sourceId: 's1', sourceType: 'API_INGEST' as const, externalId: 'e1', title: '제목', content };
+  const contentHash = createHash('sha256').update(content).digest('hex');
+  const stored = (chunks: string[], docSummary: string | null = summary) => {
+    mocks.document.findUnique.mockResolvedValue({ id: 'd1', contentHash, summary: docSummary });
+    mocks.documentChunk.findMany.mockResolvedValue(chunks.map((text, i) => ({ id: `old-${i}`, content: text })));
+  };
+
+  beforeEach(() => {
+    let n = 0;
+    mocks.documentChunk.create.mockImplementation(async ({ data }: { data: object }) => ({ id: `new-${++n}`, ...data }));
+    mocks.embedBatch.mockImplementation(async (texts: string[]) => texts.map(() => [0.1]));
+    mocks.upsert.mockResolvedValue({});
+    mocks.deletePoints.mockResolvedValue({});
+  });
+
+  it('내용이 같아도 요약으로 색인된 문서는 본문 전체로 다시 색인한다', async () => {
+    stored([summary]);
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('updated');
+    const chunks = mocks.documentChunk.create.mock.calls.map(([{ data }]) => data.content as string);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.join('\n')).toBe(content);
+    expect(mocks.document.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ summary: null }) }));
+    expect(mocks.deletePoints).toHaveBeenCalledWith('test', { wait: true, points: ['old-0'] });
+  });
+
+  it('본문으로 색인된 문서는 요약이 따로 저장돼 있어도 건너뛴다', async () => {
+    stored([lines.slice(0, 30).join('\n'), lines.slice(30).join('\n')]);
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('skipped');
+    expect(mocks.documentChunk.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('skipSummary 가 없거나 저장된 요약이 없으면 그대로 건너뛴다', async () => {
+    stored([summary]);
+    await expect(indexItem(item)).resolves.toBe('skipped');
+    stored([summary], null);
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('skipped');
+    expect(mocks.documentChunk.deleteMany).not.toHaveBeenCalled();
+  });
+});
