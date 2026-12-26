@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   document: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
   collection: { findUnique: vi.fn() },
   collectorSource: { findFirst: vi.fn() },
+  documentChunk: { findMany: vi.fn().mockResolvedValue([]), createMany: vi.fn(), deleteMany: vi.fn() },
+  $transaction: vi.fn(async (run: (tx: unknown) => Promise<unknown>): Promise<unknown> => run(mocks)),
 }));
 vi.mock('@/lib/prisma', () => ({ prisma: mocks }));
 vi.mock('@/lib/api-auth', () => ({
@@ -15,6 +17,7 @@ vi.mock('@/lib/api-auth', () => ({
 }));
 vi.mock('@/middleware/rate-limit', () => ({ rateLimitMiddleware: () => (handler: unknown) => handler }));
 vi.mock('@/lib/llm', () => ({ summarizeContent: vi.fn() }));
+vi.mock('@/lib/qdrant', () => ({ getQdrantClient: () => ({ upsert: vi.fn(), delete: vi.fn() }), getCollectionName: () => 'test', textToSparse: vi.fn() }));
 vi.mock('@/lib/rag/embedding', () => ({ getEmbeddingProvider: () => ({ embedBatch: async (texts: string[]) => texts.map(() => [0.1]) }) }));
 import { POST } from './route';
 
