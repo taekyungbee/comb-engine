@@ -1,7 +1,7 @@
 import { prisma } from '@/lib/prisma';
 import { getEmbeddingProvider } from './embedding';
 import { summarizeContent } from '@/lib/llm';
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { getQdrantClient, getCollectionName, textToSparse } from '@/lib/qdrant';
 import { getAliasEmbeddingText } from './aliases';
 import type { SourceType, Prisma } from '@prisma/client';
@@ -250,15 +250,14 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
     // 임베딩을 먼저 끝낸다. 실패하면 문서·청크·포인트를 바꾸지 않았으므로 이전 상태 그대로 다시 시도할 수 있다
     const embedded = await embedChunks(item.content, item.sourceType, item.title);
 
-    // 콘텐츠 변경됨 → 기존 청크 삭제 후 재인덱싱 (Qdrant 의 옛 포인트는 새 포인트 적재 뒤에 지운다)
-    const previousChunks = await prisma.documentChunk.findMany({
-      where: { documentId: existing.id },
-      select: { id: true },
-    });
-    await prisma.documentChunk.deleteMany({ where: { documentId: existing.id } });
-
-    await prisma.document.update({
-      where: { id: existing.id },
+    const documentId = existing.id;
+    await saveChunks(documentId, embedded, item.sourceType, {
+      title: item.title,
+      projectId: item.projectId ?? existing.projectId ?? undefined,
+      collectionId: item.collectionId ?? existing.collectionId ?? undefined,
+      url: item.url ?? existing.url ?? undefined,
+    }, (tx) => tx.document.update({
+      where: { id: documentId },
       data: {
         title: item.title,
         content: item.content,
@@ -271,14 +270,7 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
         projectId: item.projectId,
         ...(adopted ? { externalId: item.externalId } : {}),
       },
-    });
-
-    await storeChunks(existing.id, embedded, item.sourceType, {
-      title: item.title,
-      projectId: item.projectId ?? existing.projectId ?? undefined,
-      collectionId: item.collectionId ?? existing.collectionId ?? undefined,
-      url: item.url ?? existing.url ?? undefined,
-    }, previousChunks.map((c) => c.id));
+    }));
     return 'updated';
   }
 
@@ -288,8 +280,15 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
 
   // 신규 문서 (임베딩에 실패하면 문서를 만들지 않는다)
   const embedded = await embedChunks(item.content, item.sourceType, item.title);
-  const doc = await prisma.document.create({
+  const documentId = randomUUID();
+  await saveChunks(documentId, embedded, item.sourceType, {
+    title: item.title,
+    projectId: item.projectId,
+    collectionId: item.collectionId,
+    url: item.url,
+  }, (tx) => tx.document.create({
     data: {
+      id: documentId,
       sourceId: item.sourceId,
       sourceType: item.sourceType,
       externalId: item.externalId,
@@ -304,45 +303,33 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
       collectionId: item.collectionId,
       projectId: item.projectId,
     },
-  });
-
-  await storeChunks(doc.id, embedded, item.sourceType, {
-    title: item.title,
-    projectId: item.projectId,
-    collectionId: item.collectionId,
-    url: item.url,
-  });
+  }));
   return 'new';
 }
 
 /**
  * 요약으로 색인된 기존 문서를 저장된 본문 전체로 다시 색인한다 (scripts/reindex-summary-docs.ts).
- * 문서와 요약은 그대로 두고 청크만 바꾼다. 실패하면 새 청크를 지우고 이전 청크를 남겨 다시 실행할 수 있게 한다.
+ * 문서와 요약은 그대로 두고 청크만 바꾼다. 실패하면 이전 청크가 그대로 남아 다시 실행할 수 있다.
  */
 export async function reindexSummaryDocument(documentId: string): Promise<{ status: 'reindexed' | 'skipped'; chunks: number }> {
   const document = await prisma.document.findUnique({ where: { id: documentId } });
   if (!document || !(await isIndexedBySummary(document, document.sourceType))) return { status: 'skipped', chunks: 0 };
 
   const embedded = await embedChunks(document.content, document.sourceType, document.title);
-  const previousIds = (await prisma.documentChunk.findMany({
-    where: { documentId },
-    select: { id: true },
-  })).map((c) => c.id);
-
-  try {
-    const { chunks, indexed } = await storeChunks(documentId, embedded, document.sourceType, {
-      title: document.title,
-      projectId: document.projectId,
-      collectionId: document.collectionId,
-      url: document.url,
-    }, previousIds);
-    if (!indexed) throw new Error('Qdrant 적재 실패');
-    await prisma.documentChunk.deleteMany({ where: { id: { in: previousIds } } });
-    return { status: 'reindexed', chunks };
-  } catch (error) {
-    await prisma.documentChunk.deleteMany({ where: { documentId, id: { notIn: previousIds } } });
-    throw error;
-  }
+  await saveChunks(documentId, embedded, document.sourceType, {
+    title: document.title,
+    projectId: document.projectId,
+    collectionId: document.collectionId,
+    url: document.url,
+  }, async (tx) => {
+    // 값은 그대로 두고 문서를 잠근다. 임베딩하는 동안 내용이 바뀌었으면 옛 본문으로 덮어쓰지 않도록 중단한다
+    const { count } = await tx.document.updateMany({
+      where: { id: documentId, contentHash: document.contentHash },
+      data: { contentHash: document.contentHash, updatedAt: document.updatedAt },
+    });
+    if (count === 0) throw new Error('색인하는 동안 문서가 바뀌거나 삭제됨');
+  });
+  return { status: 'reindexed', chunks: embedded.length };
 }
 
 async function generateSummary(title: string, content: string, sourceType: string): Promise<string | null> {
@@ -408,74 +395,95 @@ async function embedChunks(content: string, sourceType: SourceType, title: strin
 }
 
 /**
- * 임베딩한 청크를 DB 와 Qdrant 에 저장.
- * previousChunkIds 를 주면(문서 갱신) 적재에 성공한 뒤 이 문서의 옛 포인트를 지운다.
- * 적재에 실패하면 옛 포인트를 남긴다 — 검색 결과가 비는 것보다 이전 내용이 낫다. 이때 indexed 는 false.
+ * 문서와 청크를 DB 에, 포인트를 Qdrant 에 함께 저장한다. 기존 문서면 청크와 포인트를 새것으로 바꾼다.
+ * Qdrant 작업을 DB 트랜잭션 안에서 하므로 실패하면 DB 가 되돌아가고, 같은 내용을 다시 등록할 수 있다.
+ * writeDocument 는 트랜잭션의 첫 작업이다. 문서 행을 잠가 같은 문서의 동시 갱신이 서로의 포인트를 지우지 않게 한다.
  */
-async function storeChunks(
+async function saveChunks(
   documentId: string,
   chunks: EmbeddedChunk[],
   sourceType: SourceType,
   ctx: ChunkPayloadContext,
-  previousChunkIds?: string[],
-): Promise<{ chunks: number; indexed: boolean }> {
-  const createdChunks = await Promise.all(
-    chunks.map((chunk) =>
-      prisma.documentChunk.create({
-        data: {
-          documentId,
-          content: chunk.text,
-          chunkIndex: chunk.index,
-          tokenCount: Math.ceil(chunk.text.length / 4),
-        },
-      })
-    )
-  );
+  writeDocument: (tx: Prisma.TransactionClient) => Promise<unknown>,
+): Promise<void> {
+  const qdrant = getQdrantClient();
+  const collection = getCollectionName();
+  // 청크 ID(UUID)를 Qdrant 포인트 ID 로도 쓴다
+  const rows = chunks.map((chunk) => ({
+    id: randomUUID(),
+    documentId,
+    content: chunk.text,
+    chunkIndex: chunk.index,
+    tokenCount: Math.ceil(chunk.text.length / 4),
+  }));
+  const points = rows.map((row, i) => ({
+    id: row.id,
+    vector: { dense: chunks[i].dense, text: textToSparse(row.content), alias: chunks[i].alias },
+    payload: buildChunkPayload(row, documentId, sourceType, ctx),
+  }));
+  const ids = rows.map((row) => row.id);
 
-  // Qdrant 적재
+  let previousIds: string[] = [];
+  let upsertStarted = false;
+  let cleanupStarted = false;
   try {
-    const qdrant = getQdrantClient();
-    const collection = getCollectionName();
+    await prisma.$transaction(async (tx) => {
+      await writeDocument(tx);
+      previousIds = (await tx.documentChunk.findMany({ where: { documentId }, select: { id: true } })).map((c) => c.id);
+      await tx.documentChunk.deleteMany({ where: { documentId } });
+      await tx.documentChunk.createMany({ data: rows });
 
-    // chunk.id (UUID)를 Qdrant 포인트 ID로 사용 — 레이스 컨디션 없음, upsert 안전
-    const points = createdChunks.map((chunk, i) => ({
-      id: chunk.id,
-      vector: {
-        dense: chunks[i].dense,
-        text: textToSparse(chunk.content),
-        alias: chunks[i].alias,
-      },
-      payload: buildChunkPayload(chunk, documentId, sourceType, ctx),
-    }));
-
-    await qdrant.upsert(collection, { points });
+      upsertStarted = true;
+      await qdrant.upsert(collection, { wait: true, points });
+      cleanupStarted = true;
+      await deleteStalePoints(documentId, ids, previousIds);
+    }, { maxWait: 10_000, timeout: 60_000 });
     console.log(`[Indexer] Qdrant 적재: ${points.length}개`);
-
-    if (previousChunkIds) await deleteStalePoints(documentId, points.map((p) => p.id), previousChunkIds);
-    return { chunks: points.length, indexed: true };
   } catch (error) {
-    console.error(`[Indexer] Qdrant 적재·정리 실패:`, error);
-    // Qdrant 실패해도 pgvector에는 저장됨
-    return { chunks: createdChunks.length, indexed: false };
+    if (upsertStarted) await rollbackPoints(documentId, ids, cleanupStarted ? previousIds : null);
+    throw error;
+  }
+}
+
+/**
+ * 저장에 실패했을 때 새 포인트를 지운다.
+ * previousIds 를 주면(옛 포인트 삭제를 시작한 뒤의 실패) 옛 포인트가 모두 남아 있을 때만 지운다 — 문서가 검색에서 사라지는 것을 막는다.
+ * 여기서 지우지 못한 포인트는 같은 문서를 다시 등록할 때 document_id 로 정리된다.
+ */
+async function rollbackPoints(documentId: string, ids: string[], previousIds: string[] | null): Promise<void> {
+  const qdrant = getQdrantClient();
+  const collection = getCollectionName();
+  try {
+    if (previousIds) {
+      const remaining = previousIds.length > 0
+        ? await qdrant.retrieve(collection, { ids: previousIds, with_payload: false, with_vector: false })
+        : [];
+      if (remaining.length !== previousIds.length) {
+        console.warn(`[Indexer] 옛 포인트가 이미 지워져 새 포인트를 남김: ${documentId}`);
+        return;
+      }
+    }
+    await qdrant.delete(collection, { wait: true, points: ids });
+  } catch (error) {
+    console.error(`[Indexer] 새 포인트 정리 실패: ${documentId}`, error);
   }
 }
 
 /**
  * 문서의 현재 청크가 아닌 Qdrant 포인트 삭제.
  * document_id 필터로 지우므로 이전 갱신에서 남은 포인트도 함께 정리된다.
- * document_id 가 없는 레거시 포인트는 옛 청크 ID 로 지운다.
+ * document_id 가 없는 레거시 포인트는 옛 청크 ID 로 지운다. 일부만 지워지지 않도록 한 요청으로 보낸다.
  */
 async function deleteStalePoints(documentId: string, currentIds: string[], previousIds: string[]): Promise<void> {
-  const qdrant = getQdrantClient();
-  const collection = getCollectionName();
-  await qdrant.delete(collection, {
+  await getQdrantClient().delete(getCollectionName(), {
     wait: true,
     filter: {
-      must: [{ key: 'document_id', match: { value: documentId } }],
-      must_not: [{ has_id: currentIds }],
+      should: [
+        { must: [{ key: 'document_id', match: { value: documentId } }], must_not: [{ has_id: currentIds }] },
+        ...(previousIds.length > 0 ? [{ has_id: previousIds }] : []),
+      ],
     },
   });
-  if (previousIds.length > 0) await qdrant.delete(collection, { wait: true, points: previousIds });
 }
 
 /**
