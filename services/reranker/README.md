@@ -14,6 +14,7 @@ Gitea `geng/rag-reranker` 저장소를 이 디렉터리로 흡수했다(LAZ-780,
 | 앱 | `comb-reranker` (GitHub `taekyungbee/comb-engine` `main`, build pack dockerfile) |
 | Base directory | `/services/reranker` · Dockerfile `/services/reranker/Dockerfile` |
 | 포트 | `10800:10800` |
+| 스레드 수 | 이미지 기본값 `OMP_NUM_THREADS=10`. 다른 장비로 옮기면 다시 측정할 것 |
 | comb-engine env | `RERANKER_URL=http://192.168.0.67:10800` (없으면 `http://localhost:10800` → 컨테이너 안에서 실패 → hybrid 점수 폴백) |
 
 옛 Coolify 앱 `rag-reranker`(uuid `reranker00000000000000rk`, Gitea `geng/rag-reranker`)는 exited 상태로 두었다가

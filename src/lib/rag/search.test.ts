@@ -48,4 +48,14 @@ describe('searchSimilar 재순위 후보', () => {
     await searchSimilar('질문', { limit: 100 });
     expect(sent).toHaveLength(55);
   });
+
+  it('재순위가 제한 시간을 넘기면 hybrid 순서로 응답한다', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(AbortSignal.abort(new DOMException('timeout', 'TimeoutError')));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: { signal: AbortSignal }) => { init.signal.throwIfAborted(); }));
+    mocks.query.mockResolvedValue({ points: [point('a', 'A'), point('b', 'B')] });
+    await expect(searchSimilar('질문', { limit: 5 })).resolves.toMatchObject([{ chunkId: 'a' }, { chunkId: 'b' }]);
+    expect(timeout).toHaveBeenCalledWith(25_000);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('25000ms 초과'));
+  });
 });

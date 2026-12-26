@@ -235,6 +235,8 @@ export async function searchSimilar(
 // ── Reranker (bge-reranker-v2-m3 서비스) ──
 
 const RERANKER_URL = process.env.RERANKER_URL || 'http://localhost:10800';
+/** 이 시간을 넘기면 재순위를 포기하고 hybrid 순서로 응답한다 */
+const RERANKER_TIMEOUT_MS = Number(process.env.RERANKER_TIMEOUT_MS) || 25_000;
 
 interface CandidatePoint {
   id: string | number;
@@ -258,6 +260,7 @@ async function rerank(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, documents, top_k: topK }),
+      signal: AbortSignal.timeout(RERANKER_TIMEOUT_MS),
     });
 
     if (!resp.ok) {
@@ -273,9 +276,10 @@ async function rerank(
       ...candidates[r.index],
       score: r.score,
     }));
-  } catch {
-    // Reranker 서비스 다운 시 fallback: hybrid 점수 그대로
-    console.warn('[Search] Reranker 서비스 연결 실패, hybrid 점수 사용');
+  } catch (error) {
+    // Reranker 서비스 다운·시간 초과 시 fallback: hybrid 점수 그대로
+    const reason = error instanceof Error && error.name === 'TimeoutError' ? `${RERANKER_TIMEOUT_MS}ms 초과` : '연결 실패';
+    console.warn(`[Search] Reranker ${reason}, hybrid 점수 사용`);
     return candidates.slice(0, topK);
   }
 }
