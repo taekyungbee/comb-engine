@@ -72,6 +72,26 @@ describe('MEMBER /api/ingest title adoption', () => {
   });
 });
 
+describe('MEMBER /api/ingest url 이주', () => {
+  const extra = { externalId: undefined, adoptByTitle: false, adoptByUrl: true, url: 'file:///wiki/a.md' };
+
+  it('다른 사용자의 비공개 컬렉션 문서는 403 으로 거부한다', async () => {
+    mocks.document.findFirst.mockResolvedValue({ id: 'private-doc', projectId: null, collectionId: 'private' });
+    mocks.collection.findUnique.mockResolvedValue({ ownerId: 'other', visibility: 'PRIVATE' });
+    expect((await POST(request(extra), undefined)).status).toBe(403);
+    expect(mocks.document.update).not.toHaveBeenCalled();
+  });
+
+  it('url 해시를 externalId 로 넘겨준다', async () => {
+    const legacy = { id: 'legacy', projectId: null, collectionId: null, contentHash: createHash('sha256').update(content).digest('hex') };
+    mocks.document.findFirst.mockResolvedValue(legacy);
+    mocks.document.update.mockResolvedValue(legacy);
+    expect((await POST(request(extra), undefined)).status).toBe(201);
+    const externalId = createHash('sha256').update('url:file:///wiki/a.md').digest('hex').slice(0, 32);
+    expect(mocks.document.update).toHaveBeenCalledWith({ where: { id: 'legacy' }, data: { externalId } });
+  });
+});
+
 describe('/api/ingest skipSummary', () => {
   it('does not call the summarizer when skipSummary is true', async () => {
     const { summarizeContent } = await import('@/lib/llm');
