@@ -42,7 +42,7 @@ To ensure fair usage, API requests are rate-limited per API key (with a fallback
 - **Purpose:** Data ingestion (text or image).
 - **Auth:** API Key or Session
 - **Role:** ADMIN, MEMBER
-- **Body:** `{ title, content, url?, tags?, collectionId?, projectId?, metadata?, externalId?, skipSummary? }` (or multipart for images). `skipSummary: true`면 LLM 요약 없이 본문을 그대로 청크·임베딩한다(외부 LLM 전송 금지 문서, 본문 전체 검색이 필요한 위키용). 요약으로 색인돼 있던 문서는 내용이 같아도 본문으로 다시 색인한다
+- **Body:** `{ title, content, url?, tags?, collectionId?, projectId?, metadata?, externalId?, skipSummary? }` (or multipart for images). 색인은 항상 본문 전체로 한다. 요약은 표시용으로 저장하며, `skipSummary: true`면 요약을 만들지 않는다(외부 LLM 전송 금지 문서용). 예전에 요약으로 색인된 문서를 `skipSummary: true`로 다시 보내면 내용이 같아도 본문으로 다시 색인한다
 - **Response:** `{ success, data: { status } }`
 
 ### 3. POST /api/collect
