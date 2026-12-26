@@ -14,7 +14,8 @@ vi.mock('@/lib/qdrant', () => ({
 }));
 vi.mock('@/lib/llm', () => ({ summarizeContent: vi.fn() }));
 vi.mock('./embedding', () => ({ getEmbeddingProvider: () => ({ embedBatch: mocks.embedBatch }) }));
-import { deleteDocuments, indexItem } from './indexer';
+import { summarizeContent } from '@/lib/llm';
+import { deleteDocuments, indexItem, reindexSummaryDocument } from './indexer';
 
 beforeEach(() => { vi.resetAllMocks(); });
 
@@ -148,5 +149,122 @@ describe('indexItem url 이주', () => {
     mocks.embedBatch.mockResolvedValue([[0.1]]);
     await expect(indexItem(item, { authorizeDocument: vi.fn(), skipSummary: true })).resolves.toBe('new');
     expect(mocks.document.update).not.toHaveBeenCalled();
+  });
+});
+
+describe('indexItem 요약 색인을 본문 색인으로 교체', () => {
+  const lines = Array.from({ length: 60 }, (_, i) => `${i}번째 줄: 본문 뒤쪽까지 검색되어야 하는 내용입니다.`);
+  const content = lines.join('\n');
+  const summary = '- 요약 한 줄';
+  const item = { sourceId: 's1', sourceType: 'API_INGEST' as const, externalId: 'e1', title: '제목', content };
+  const contentHash = createHash('sha256').update(content).digest('hex');
+  const stored = (chunks: string[], docSummary: string | null = summary) => {
+    mocks.document.findUnique.mockResolvedValue({ id: 'd1', contentHash, summary: docSummary });
+    mocks.documentChunk.findMany.mockResolvedValue(chunks.map((text, i) => ({ id: `old-${i}`, content: text })));
+  };
+
+  beforeEach(() => {
+    let n = 0;
+    mocks.documentChunk.create.mockImplementation(async ({ data }: { data: object }) => ({ id: `new-${++n}`, ...data }));
+    mocks.embedBatch.mockImplementation(async (texts: string[]) => texts.map(() => [0.1]));
+    mocks.upsert.mockResolvedValue({});
+    mocks.deletePoints.mockResolvedValue({});
+  });
+
+  it('내용이 같아도 요약으로 색인된 문서는 본문 전체로 다시 색인한다', async () => {
+    stored([summary]);
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('updated');
+    const chunks = mocks.documentChunk.create.mock.calls.map(([{ data }]) => data.content as string);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.join('\n')).toBe(content);
+    expect(mocks.document.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ summary: null }) }));
+    expect(mocks.deletePoints).toHaveBeenCalledWith('test', { wait: true, points: ['old-0'] });
+  });
+
+  it('본문으로 색인된 문서는 요약이 따로 저장돼 있어도 건너뛴다', async () => {
+    stored([lines.slice(0, 30).join('\n'), lines.slice(30).join('\n')]);
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('skipped');
+    expect(mocks.documentChunk.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('skipSummary 가 없거나 저장된 요약이 없으면 그대로 건너뛴다', async () => {
+    stored([summary]);
+    await expect(indexItem(item)).resolves.toBe('skipped');
+    stored([summary], null);
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('skipped');
+    expect(mocks.documentChunk.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('본문 전체 색인', () => {
+  const lines = Array.from({ length: 200 }, (_, i) => `${i}번째 줄: 본문 뒤쪽까지 검색되어야 하는 내용입니다.`);
+  const content = lines.join('\n');
+  const item = { sourceId: 's1', sourceType: 'BAALDA' as const, externalId: 'e1', title: '제목', content };
+  const createdText = () => mocks.documentChunk.create.mock.calls.map(([{ data }]) => data.content as string);
+
+  beforeEach(() => {
+    let n = 0;
+    mocks.documentChunk.create.mockImplementation(async ({ data }: { data: object }) => ({ id: `new-${++n}`, ...data }));
+    mocks.documentChunk.findMany.mockResolvedValue([{ id: 'old-0', content: '- 요약 한 줄' }]);
+    mocks.embedBatch.mockImplementation(async (texts: string[]) => texts.map(() => [0.1]));
+    mocks.upsert.mockResolvedValue({});
+    mocks.deletePoints.mockResolvedValue({});
+    vi.mocked(summarizeContent).mockResolvedValue('- 요약 한 줄');
+  });
+
+  it('새 문서는 요약이 있어도 본문 전체를 색인하고 요약은 저장만 한다', async () => {
+    mocks.document.findUnique.mockResolvedValue(null);
+    mocks.document.create.mockResolvedValue({ id: 'd1' });
+    await expect(indexItem(item)).resolves.toBe('new');
+    expect(createdText().join('\n')).toBe(content);
+    expect(mocks.document.create).toHaveBeenCalledWith({ data: expect.objectContaining({ summary: '- 요약 한 줄' }) });
+  });
+
+  it('수집기가 요약을 넘겨도 본문 전체를 색인한다', async () => {
+    mocks.document.findUnique.mockResolvedValue(null);
+    mocks.document.create.mockResolvedValue({ id: 'd1' });
+    await indexItem({ ...item, summary: '수집기 요약' });
+    expect(createdText().join('\n')).toBe(content);
+    expect(summarizeContent).not.toHaveBeenCalled();
+  });
+
+  it('내용이 바뀐 문서도 요약이 있어도 본문 전체로 갱신한다', async () => {
+    mocks.document.findUnique.mockResolvedValue({ id: 'd1', contentHash: 'old-hash' });
+    await expect(indexItem(item)).resolves.toBe('updated');
+    expect(createdText().join('\n')).toBe(content);
+  });
+
+  describe('reindexSummaryDocument', () => {
+    const document = { id: 'd1', title: '제목', content, summary: '- 요약 한 줄', sourceType: 'BAALDA', projectId: 'p1', collectionId: null, url: null };
+
+    it('저장된 본문으로 다시 색인하고 새 포인트를 적재한 뒤 이전 청크를 지운다', async () => {
+      mocks.document.findUnique.mockResolvedValue(document);
+      const result = await reindexSummaryDocument('d1');
+      expect(createdText().length).toBeGreaterThan(1);
+      expect(result).toEqual({ status: 'reindexed', chunks: createdText().length });
+      expect(createdText().join('\n')).toBe(content);
+      expect(mocks.document.update).not.toHaveBeenCalled();
+      expect(mocks.documentChunk.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { id: { in: ['old-0'] } } });
+      expect(mocks.upsert.mock.invocationCallOrder[0]).toBeLessThan(mocks.documentChunk.deleteMany.mock.invocationCallOrder[0]);
+      expect(mocks.upsert.mock.calls[0][1].points[0].payload).toMatchObject({ project_id: 'p1', document_id: 'd1' });
+    });
+
+    it('이미 본문으로 색인된 문서는 건너뛴다', async () => {
+      mocks.document.findUnique.mockResolvedValue(document);
+      mocks.documentChunk.findMany.mockResolvedValue([{ id: 'c1', content: lines[0] }]);
+      await expect(reindexSummaryDocument('d1')).resolves.toEqual({ status: 'skipped', chunks: 0 });
+      expect(mocks.documentChunk.create).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['임베딩', () => mocks.embedBatch.mockRejectedValue(new Error('Ollama unavailable'))],
+      ['Qdrant 적재', () => mocks.upsert.mockRejectedValue(new Error('Qdrant unavailable'))],
+    ])('%s에 실패하면 새 청크만 지우고 이전 청크와 포인트를 남긴다', async (_name, fail) => {
+      mocks.document.findUnique.mockResolvedValue(document);
+      fail();
+      await expect(reindexSummaryDocument('d1')).rejects.toThrow();
+      expect(mocks.documentChunk.deleteMany).toHaveBeenCalledExactlyOnceWith({ where: { documentId: 'd1', id: { notIn: ['old-0'] } } });
+      expect(mocks.deletePoints).not.toHaveBeenCalled();
+    });
   });
 });

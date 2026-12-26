@@ -32,7 +32,10 @@ export interface IndexableItem {
 }
 
 export interface IndexOptions {
-  /** true면 요약만 스킵 (임베딩은 항상 실행) */
+  /**
+   * true면 LLM 요약을 만들지 않는다(외부 LLM 전송 금지 문서용). 색인은 이 값과 관계없이 항상 본문 전체로 한다.
+   * 예전에 요약으로 색인된 문서를 다시 보내면 내용이 같아도 본문으로 다시 색인한다.
+   */
   skipSummary?: boolean;
   /** Called before touching an existing document. Title/URL adoption requires this check. */
   authorizeDocument?: (document: { collectionId: string | null; projectId: string | null }) => Promise<void>;
@@ -155,6 +158,18 @@ function smartChunk(content: string, opts: { sourceType: string }): { text: stri
   return chunkByLines(content, CHUNK_SIZE);
 }
 
+/** 현재 청크가 본문이 아니라 저장된 요약으로 만들어졌는지 확인. 요약이 있어도 본문으로 색인된 문서는 false. */
+export async function isIndexedBySummary(document: { id: string; summary: string | null }, sourceType: string): Promise<boolean> {
+  if (!document.summary) return false;
+  const chunks = await prisma.documentChunk.findMany({
+    where: { documentId: document.id },
+    select: { content: true },
+    orderBy: { chunkIndex: 'asc' },
+  });
+  const summaryChunks = smartChunk(document.summary, { sourceType });
+  return chunks.length === summaryChunks.length && chunks.every((c, i) => c.content === summaryChunks[i].text);
+}
+
 export async function indexItem(item: IndexableItem, options: IndexOptions = {}): Promise<'new' | 'updated' | 'skipped'> {
   const { skipSummary = false } = options;
 
@@ -205,7 +220,9 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
 
   if (existing) {
     if (existing.contentHash === contentHash) {
-      return 'skipped';
+      // 요약만 색인된 문서를 본문 색인으로 바꿀 때는 내용이 같아도 다시 색인한다 (LAZ-1111)
+      const switchToFullText = skipSummary && !item.summary && await isIndexedBySummary(existing, item.sourceType);
+      if (!switchToFullText) return 'skipped';
     }
     // 콘텐츠 변경됨 → 기존 청크 삭제 후 재인덱싱 (Qdrant 의 옛 포인트는 새 포인트 적재 뒤에 지운다)
     const previousChunks = await prisma.documentChunk.findMany({
@@ -233,8 +250,8 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
       },
     });
 
-    const chunkContent = summary || item.content;
-    await createAndEmbedChunks(existing.id, chunkContent, item.sourceType, {
+    // 요약은 표시용으로만 저장하고 색인은 본문 전체로 한다 (LAZ-1111)
+    await createAndEmbedChunks(existing.id, item.content, item.sourceType, {
       title: item.title,
       projectId: item.projectId ?? existing.projectId ?? undefined,
       collectionId: item.collectionId ?? existing.collectionId ?? undefined,
@@ -266,14 +283,42 @@ export async function indexItem(item: IndexableItem, options: IndexOptions = {})
     },
   });
 
-  const chunkContent = summary || item.content;
-  await createAndEmbedChunks(doc.id, chunkContent, item.sourceType, {
+  await createAndEmbedChunks(doc.id, item.content, item.sourceType, {
     title: item.title,
     projectId: item.projectId,
     collectionId: item.collectionId,
     url: item.url,
   });
   return 'new';
+}
+
+/**
+ * 요약으로 색인된 기존 문서를 저장된 본문 전체로 다시 색인한다 (scripts/reindex-summary-docs.ts).
+ * 문서와 요약은 그대로 두고 청크만 바꾼다. 실패하면 새 청크를 지우고 이전 청크를 남겨 다시 실행할 수 있게 한다.
+ */
+export async function reindexSummaryDocument(documentId: string): Promise<{ status: 'reindexed' | 'skipped'; chunks: number }> {
+  const document = await prisma.document.findUnique({ where: { id: documentId } });
+  if (!document || !(await isIndexedBySummary(document, document.sourceType))) return { status: 'skipped', chunks: 0 };
+
+  const previousIds = (await prisma.documentChunk.findMany({
+    where: { documentId },
+    select: { id: true },
+  })).map((c) => c.id);
+
+  try {
+    const { chunks, indexed } = await createAndEmbedChunks(documentId, document.content, document.sourceType, {
+      title: document.title,
+      projectId: document.projectId,
+      collectionId: document.collectionId,
+      url: document.url,
+    }, previousIds);
+    if (!indexed) throw new Error('Qdrant 적재 실패');
+    await prisma.documentChunk.deleteMany({ where: { id: { in: previousIds } } });
+    return { status: 'reindexed', chunks };
+  } catch (error) {
+    await prisma.documentChunk.deleteMany({ where: { documentId, id: { notIn: previousIds } } });
+    throw error;
+  }
 }
 
 async function generateSummary(title: string, content: string, sourceType: string): Promise<string | null> {
@@ -319,7 +364,7 @@ export function buildChunkPayload(
 /**
  * 청크 생성 + 임베딩 + Qdrant 적재.
  * previousChunkIds 를 주면(문서 갱신) 적재에 성공한 뒤 이 문서의 옛 포인트를 지운다.
- * 적재에 실패하면 옛 포인트를 남긴다 — 검색 결과가 비는 것보다 이전 내용이 낫다.
+ * 적재에 실패하면 옛 포인트를 남긴다 — 검색 결과가 비는 것보다 이전 내용이 낫다. 이때 indexed 는 false.
  */
 async function createAndEmbedChunks(
   documentId: string,
@@ -327,7 +372,7 @@ async function createAndEmbedChunks(
   sourceType: SourceType,
   ctx: ChunkPayloadContext,
   previousChunkIds?: string[],
-): Promise<void> {
+): Promise<{ chunks: number; indexed: boolean }> {
   const title = ctx.title;
   const chunks = smartChunk(content, { sourceType });
 
@@ -375,11 +420,12 @@ async function createAndEmbedChunks(
     console.log(`[Indexer] Qdrant 적재: ${points.length}개`);
 
     if (previousChunkIds) await deleteStalePoints(documentId, points.map((p) => p.id), previousChunkIds);
+    return { chunks: points.length, indexed: true };
   } catch (error) {
     console.error(`[Indexer] Qdrant 적재·정리 실패:`, error);
     // Qdrant 실패해도 pgvector에는 저장됨
+    return { chunks: createdChunks.length, indexed: false };
   }
-
 }
 
 /**
