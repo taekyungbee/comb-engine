@@ -1,15 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 
 const mocks = vi.hoisted(() => ({
-  document: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), deleteMany: vi.fn() },
-  documentChunk: { findMany: vi.fn(), deleteMany: vi.fn() },
+  document: { findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), create: vi.fn(), deleteMany: vi.fn() },
+  documentChunk: { findMany: vi.fn(), create: vi.fn(), deleteMany: vi.fn() },
   deletePoints: vi.fn(),
+  upsert: vi.fn(),
+  embedBatch: vi.fn(),
 }));
 vi.mock('@/lib/prisma', () => ({ prisma: { document: mocks.document, documentChunk: mocks.documentChunk } }));
 vi.mock('@/lib/qdrant', () => ({
-  getQdrantClient: () => ({ delete: mocks.deletePoints }), getCollectionName: () => 'test', textToSparse: vi.fn(),
+  getQdrantClient: () => ({ delete: mocks.deletePoints, upsert: mocks.upsert }), getCollectionName: () => 'test', textToSparse: vi.fn(),
 }));
 vi.mock('@/lib/llm', () => ({ summarizeContent: vi.fn() }));
+vi.mock('./embedding', () => ({ getEmbeddingProvider: () => ({ embedBatch: mocks.embedBatch }) }));
 import { deleteDocuments, indexItem } from './indexer';
 
 beforeEach(() => { vi.resetAllMocks(); });
@@ -58,5 +62,91 @@ describe('deleteDocuments legacy points', () => {
     mocks.deletePoints.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('Qdrant unavailable'));
     await expect(deleteDocuments(['d1'])).rejects.toThrow('Qdrant unavailable');
     expect(mocks.document.deleteMany).not.toHaveBeenCalled();
+  });
+});
+
+describe('indexItem 갱신 시 옛 Qdrant 포인트 정리', () => {
+  const item = { sourceId: 's1', sourceType: 'API_INGEST' as const, externalId: 'e1', title: '제목', content: '바뀐 본문입니다. 충분히 긴 내용.' };
+
+  beforeEach(() => {
+    let n = 0;
+    mocks.document.findUnique.mockResolvedValue({ id: 'd1', contentHash: 'old-hash' });
+    mocks.documentChunk.findMany.mockResolvedValue([{ id: 'old-chunk' }]);
+    mocks.documentChunk.create.mockImplementation(async ({ data }: { data: object }) => ({ id: `new-${++n}`, ...data }));
+    mocks.embedBatch.mockImplementation(async (texts: string[]) => texts.map(() => [0.1]));
+    mocks.upsert.mockResolvedValue({});
+    mocks.deletePoints.mockResolvedValue({});
+  });
+
+  it('새 포인트를 적재한 뒤 이 문서의 옛 포인트만 지운다', async () => {
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('updated');
+    expect(mocks.deletePoints).toHaveBeenCalledWith('test', {
+      wait: true,
+      filter: { must: [{ key: 'document_id', match: { value: 'd1' } }], must_not: [{ has_id: ['new-1'] }] },
+    });
+    expect(mocks.deletePoints).toHaveBeenCalledWith('test', { wait: true, points: ['old-chunk'] });
+    expect(mocks.upsert.mock.invocationCallOrder[0]).toBeLessThan(mocks.deletePoints.mock.invocationCallOrder[0]);
+  });
+
+  it('적재에 실패하면 옛 포인트를 남긴다', async () => {
+    mocks.upsert.mockRejectedValue(new Error('Qdrant unavailable'));
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('updated');
+    expect(mocks.deletePoints).not.toHaveBeenCalled();
+  });
+
+  it('새 문서는 삭제를 호출하지 않는다', async () => {
+    mocks.document.findUnique.mockResolvedValue(null);
+    mocks.document.create.mockResolvedValue({ id: 'd2' });
+    await expect(indexItem(item, { skipSummary: true })).resolves.toBe('new');
+    expect(mocks.deletePoints).not.toHaveBeenCalled();
+  });
+});
+
+describe('indexItem url 이주', () => {
+  const url = 'file:///wiki/pages/a.md';
+  const item = { sourceId: 's1', sourceType: 'API_INGEST' as const, externalId: 'url-id', url, title: '바뀐 제목', content: '본문은 그대로인 문서입니다.', adoptByUrl: true };
+  const contentHash = createHash('sha256').update(item.content).digest('hex');
+
+  beforeEach(() => { mocks.document.findUnique.mockResolvedValue(null); });
+
+  it('제목이 바뀌어도 같은 소스·프로젝트·url 의 최신 문서를 이어받는다', async () => {
+    const legacy = { id: 'legacy', externalId: 'old-id', contentHash };
+    mocks.document.findFirst.mockResolvedValue(legacy);
+    mocks.document.update.mockResolvedValue(legacy);
+    await expect(indexItem(item, { authorizeDocument: vi.fn() })).resolves.toBe('skipped');
+    expect(mocks.document.findFirst).toHaveBeenCalledExactlyOnceWith({
+      where: { sourceId: 's1', projectId: null, url }, orderBy: { collectedAt: 'desc' },
+    });
+    expect(mocks.document.update).toHaveBeenCalledWith({ where: { id: 'legacy' }, data: { externalId: 'url-id' } });
+    expect(mocks.document.create).not.toHaveBeenCalled();
+  });
+
+  it('url 로 못 찾으면 adoptByTitle 이 켜진 경우에만 제목으로 찾는다', async () => {
+    const moved = { id: 'moved', externalId: 'old-id', contentHash };
+    mocks.document.findFirst.mockImplementation(async ({ where }: { where: { title?: string } }) => (where.title ? moved : null));
+    mocks.document.update.mockResolvedValue(moved);
+    await expect(indexItem({ ...item, adoptByTitle: true }, { authorizeDocument: vi.fn() })).resolves.toBe('skipped');
+    expect(mocks.document.findFirst).toHaveBeenCalledTimes(2);
+    expect(mocks.document.update).toHaveBeenCalledWith({ where: { id: 'moved' }, data: { externalId: 'url-id' } });
+  });
+
+  it('권한 검사 없이는 이어받지 않는다', async () => {
+    await expect(indexItem(item)).rejects.toThrow('requires document authorization');
+    expect(mocks.document.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('권한이 없는 문서는 바꾸지 않는다', async () => {
+    mocks.document.findFirst.mockResolvedValue({ id: 'private-doc' });
+    await expect(indexItem(item, { authorizeDocument: vi.fn().mockRejectedValue(new Error('Forbidden')) })).rejects.toThrow('Forbidden');
+    expect(mocks.document.update).not.toHaveBeenCalled();
+  });
+
+  it('url 이 다르면 제목이 같아도 이어받지 않는다', async () => {
+    mocks.document.findFirst.mockImplementation(async ({ where }: { where: { title?: string } }) => (where.title ? { id: 'same-title' } : null));
+    mocks.document.create.mockResolvedValue({ id: 'd3' });
+    mocks.documentChunk.create.mockResolvedValue({ id: 'c1', content: item.content });
+    mocks.embedBatch.mockResolvedValue([[0.1]]);
+    await expect(indexItem(item, { authorizeDocument: vi.fn(), skipSummary: true })).resolves.toBe('new');
+    expect(mocks.document.update).not.toHaveBeenCalled();
   });
 });

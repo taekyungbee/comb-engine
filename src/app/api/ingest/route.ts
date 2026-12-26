@@ -78,6 +78,7 @@ async function handleTextIngest(request: NextRequest, userId: string) {
     metadata,
     externalId: givenExternalId,
     adoptByTitle,
+    adoptByUrl,
     skipSummary,
   } = await request.json();
 
@@ -121,6 +122,7 @@ async function handleTextIngest(request: NextRequest, userId: string) {
     collectionId,
     projectId,
     adoptByTitle: adoptByTitle === true,
+    adoptByUrl: adoptByUrl === true,
   }, {
     // 외부 LLM으로 본문을 보내면 안 되는 문서는 요약 없이 본문 그대로 청크·임베딩한다
     skipSummary: skipSummary === true,
