@@ -62,6 +62,8 @@ async function handler(request: NextRequest) {
         { status: error.statusCode },
       );
     }
+    // fetch 오류의 실제 원인은 cause 에 있다
+    console.error("[Search] 검색 실패", error);
     const message = error instanceof Error ? error.message : "Unknown error";
     return NextResponse.json(
       { success: false, error: { message, code: "SEARCH_FAILED" } },
