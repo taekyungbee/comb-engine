@@ -2,15 +2,9 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# 일반 패키지
-RUN pip install --no-cache-dir \
-    fastapi \
-    uvicorn \
-    sentence-transformers \
-    pydantic
-
-# PyTorch CPU only
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+# 다시 빌드해도 같은 버전이 설치되도록 requirements.txt 에 모두 고정한다 (LAZ-1120)
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
 
