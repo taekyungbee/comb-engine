@@ -73,7 +73,8 @@ pnpm db:studio     # Prisma Studio
 ## 인증/권한
 
 - NextAuth v5 + Google OAuth
-- 첫 1명만 ADMIN 자동 등록, 이후 가입 차단
+- 첫 1명과 `ADMIN_EMAILS`에 등록된 Google 계정만 ADMIN 자동 등록, 그 외 가입 차단
+- `AUTH_URL`은 브라우저 접속 주소와 같아야 함(없으면 Google 복귀 주소가 `0.0.0.0`이 되어 로그인 실패)
 - API Key: `Authorization: ApiKey comb_xxx...` (comb-hub 등 외부 클라이언트)
 - 모든 API 엔드포인트는 인증이 필수입니다.
 
